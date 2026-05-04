@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>URL Enrichment Pipeline</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      max-width: 880px; margin: 2rem auto; padding: 0 1rem;
+    }
+    h1 { margin: 0 0 1rem; }
+    form { display: flex; gap: .5rem; margin-bottom: 1.5rem; }
+    input[type=url] { flex: 1; padding: .6rem .8rem; font-size: 1rem; border: 1px solid #888; border-radius: 6px; }
+    button { padding: .6rem 1rem; font-size: 1rem; border: 0; border-radius: 6px; background: #2563eb; color: white; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .meta { color: #666; font-size: .85rem; margin-bottom: 1rem; word-break: break-all; }
+    .step {
+      border: 1px solid #888; border-radius: 8px; padding: .9rem 1rem; margin-bottom: .8rem;
+      transition: background-color .2s;
+    }
+    .step h2 { margin: 0 0 .4rem; font-size: 1rem; display: flex; align-items: center; gap: .5rem; }
+    .step pre { margin: .4rem 0 0; padding: .6rem; background: rgba(127,127,127,.1); border-radius: 4px; overflow-x: auto; font-size: .85rem; }
+    .badge {
+      display: inline-block; padding: .1rem .55rem; border-radius: 999px;
+      font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .03em;
+    }
+    .badge.pending  { background: #e5e7eb; color: #374151; }
+    .badge.running  { background: #fde68a; color: #78350f; }
+    .badge.done     { background: #bbf7d0; color: #14532d; }
+    .badge.failed   { background: #fecaca; color: #7f1d1d; }
+    .summary { font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>URL Enrichment Pipeline</h1>
+
+  <form id="form">
+    <input id="url" type="url" placeholder="https://example.com" required />
+    <button id="submit" type="submit">Enrich</button>
+  </form>
+
+  <div id="meta" class="meta" hidden></div>
+
+  <section id="steps">
+    <div class="step" data-step="scrape"><h2>1. Scrape <span class="badge pending">pending</span></h2></div>
+    <div class="step" data-step="parse"><h2>2. Parse <span class="badge pending">pending</span></h2></div>
+    <div class="step" data-step="score"><h2>3. Score <span class="badge pending">pending</span></h2></div>
+  </section>
+
+  <div id="done" class="step" hidden><h2>Pipeline <span id="finalBadge" class="badge done">done</span></h2></div>
+
+  <script>
+    const form    = document.getElementById("form");
+    const urlEl   = document.getElementById("url");
+    const submit  = document.getElementById("submit");
+    const metaEl  = document.getElementById("meta");
+    const doneBox = document.getElementById("done");
+    const finalBadge = document.getElementById("finalBadge");
+
+    let evt = null;
+
+    function reset() {
+      metaEl.hidden = true;
+      doneBox.hidden = true;
+      for (const step of document.querySelectorAll(".step[data-step]")) {
+        step.querySelector(".badge").className = "badge pending";
+        step.querySelector(".badge").textContent = "pending";
+        const pre = step.querySelector("pre");
+        if (pre) pre.remove();
+      }
+    }
+
+    function setBadge(stepName, klass, text) {
+      const step = document.querySelector(`.step[data-step="${stepName}"]`);
+      if (!step) return;
+      const badge = step.querySelector(".badge");
+      badge.className = `badge ${klass}`;
+      badge.textContent = text;
+    }
+
+    function setBody(stepName, payload) {
+      const step = document.querySelector(`.step[data-step="${stepName}"]`);
+      if (!step) return;
+      let pre = step.querySelector("pre");
+      if (!pre) { pre = document.createElement("pre"); step.appendChild(pre); }
+      pre.textContent = JSON.stringify(payload, null, 2);
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      reset();
+      submit.disabled = true;
+
+      try {
+        const res = await fetch("/enrich", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: urlEl.value }),
+        });
+        const body = await res.json().catch(() => null);
+        if (!res.ok || !body || !body.success) {
+          const err = body && body.error;
+          const msg = err ? `${err.code}: ${err.message}` : `HTTP ${res.status}`;
+          alert(`Request failed — ${msg}`);
+          submit.disabled = false;
+          return;
+        }
+        const accepted = body.data;
+        metaEl.hidden = false;
+        metaEl.textContent = `Job ${accepted.job_id} — streaming…`;
+
+        if (evt) evt.close();
+        evt = new EventSource(accepted.stream_url);
+
+        evt.addEventListener("step_started", (m) => {
+          const data = JSON.parse(m.data);
+          setBadge(data.step, "running", "running");
+        });
+        evt.addEventListener("step_completed", (m) => {
+          const data = JSON.parse(m.data);
+          setBadge(data.step, "done", "done");
+          setBody(data.step, data.result);
+        });
+        evt.addEventListener("step_failed", (m) => {
+          const data = JSON.parse(m.data);
+          setBadge(data.step, "failed", "failed");
+          setBody(data.step, { error_code: data.error_code, message: data.message });
+        });
+        evt.addEventListener("done", (m) => {
+          const data = JSON.parse(m.data);
+          doneBox.hidden = false;
+          finalBadge.className = `badge ${data.status === "succeeded" ? "done" : "failed"}`;
+          finalBadge.textContent = data.status;
+          evt.close();
+          evt = null;
+          submit.disabled = false;
+        });
+        evt.onerror = () => {
+          metaEl.textContent += " (stream interrupted — pipeline still running, refresh to fetch result)";
+          submit.disabled = false;
+        };
+      } catch (err) {
+        alert(`Error: ${err}`);
+        submit.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
